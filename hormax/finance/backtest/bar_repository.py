@@ -8,9 +8,9 @@ fingerprint that identifies exactly what was used (DOMAIN D-36, D-37).
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -21,7 +21,7 @@ from hormax.finance.backtest.envelope import BarEnvelope, ErrorEnvelope
 from hormax.finance.backtest.error_codes import BacktestErrorCode
 from hormax.finance.backtest.provenance import ProvenanceRecord, fingerprint
 from hormax.finance.backtest.store import BarStore
-from hormax.finance.backtest.validator import BarValidator
+from hormax.finance.backtest.validator import BarValidator, build_gap_report
 from hormax.finance.stocks.data_sources.stock_data_source import StockDataSource
 from hormax.finance.stocks.entities import Ticker
 
@@ -34,6 +34,14 @@ MIN_HISTORY_YEARS = 10
 
 DEFAULT_CURRENCY = "USD"
 DEFAULT_TIMEZONE = "America/New_York"
+
+# Slack allowed when comparing a requested range against stored coverage. A
+# request may legitimately begin on a Saturday or end on a holiday, and two
+# fetches of adjoining ranges leave the weekend between them with no bar, so
+# coverage counts as short only once the shortfall exceeds a long weekend plus
+# a holiday. Beyond that the request really does reach dates nobody has fetched
+# yet, and serving the stored slice for it would be half a dataset (D-36).
+COVERAGE_TOLERANCE_DAYS = 4
 
 
 def long_history_start(end: date, years: int = MIN_HISTORY_YEARS) -> date:
@@ -54,6 +62,64 @@ def long_history_start(end: date, years: int = MIN_HISTORY_YEARS) -> date:
         return end.replace(year=end.year - years)
     except ValueError:
         return end.replace(year=end.year - years, day=28)
+
+
+def _parse_day(value: Any) -> Optional[date]:
+    """Parse a canonical ``YYYY-MM-DD`` value, or ``None`` if it is not one."""
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _merge_ranges(
+    ranges: List[Tuple[date, date]], tolerance_days: int
+) -> List[Tuple[date, date]]:
+    """Merge overlapping and near-adjacent date ranges, oldest first.
+
+    Two fetches of adjoining ranges are one continuous stretch of coverage, so
+    ranges separated by no more than ``tolerance_days`` are joined; the gap
+    between them is a weekend or a holiday, not missing history.
+
+    Args:
+        ranges: ``(start, end)`` pairs, in any order.
+        tolerance_days: Largest gap still treated as continuous.
+
+    Returns:
+        Disjoint ranges sorted by start date.
+    """
+    merged: List[Tuple[date, date]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + timedelta(days=tolerance_days + 1):
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def coverage_contains(
+    ranges: List[Tuple[date, date]],
+    start: date,
+    end: date,
+    tolerance_days: int = COVERAGE_TOLERANCE_DAYS,
+) -> bool:
+    """Is ``[start, end]`` already inside one stretch of ``ranges``?
+
+    Args:
+        ranges: Covered ``(start, end)`` pairs, in any order.
+        start: Inclusive start of the requested range.
+        end: Inclusive end of the requested range.
+        tolerance_days: Shortfall at either edge still counted as covered.
+
+    Returns:
+        ``True`` when one covered stretch reaches both edges of the request.
+    """
+    slack = timedelta(days=tolerance_days)
+    for covered_start, covered_end in _merge_ranges(ranges, tolerance_days):
+        if covered_start - slack <= start and end <= covered_end + slack:
+            return True
+    return False
 
 
 class BarRepository:
@@ -91,10 +157,11 @@ class BarRepository:
     ) -> BarEnvelope | ErrorEnvelope:
         """Return bars for ``symbol`` over ``[start, end]``.
 
-        Reads the store first and only goes to the provider when the store has
-        nothing for the range or ``force_refresh`` is set. Either way the bars
-        in the returned envelope are read back *from the store*, so a backtest
-        can never run on data that was never landed (DOMAIN D-36).
+        Reads the store first and goes to the provider when the store has
+        nothing for the range, when the request reaches past what has already
+        been fetched, or when ``force_refresh`` is set. Either way the bars in
+        the returned envelope are read back *from the store*, so a backtest can
+        never run on data that was never landed (DOMAIN D-36).
 
         Args:
             symbol: Ticker symbol.
@@ -126,11 +193,9 @@ class BarRepository:
                 message=f"Start {start.isoformat()} is after end {end.isoformat()}",
             )
 
-        start_text, end_text = start.isoformat(), end.isoformat()
-
         try:
             if not force_refresh:
-                cached = self._from_store(symbol, start_text, end_text, currency, timezone_name)
+                cached = self._from_store(symbol, start, end, currency, timezone_name)
                 if cached is not None:
                     return cached
             return self._refresh(symbol, start, end, currency, timezone_name)
@@ -161,31 +226,43 @@ class BarRepository:
     def _from_store(
         self,
         symbol: str,
-        start_text: str,
-        end_text: str,
+        start: date,
+        end: date,
         currency: str,
         timezone_name: str,
     ) -> Optional[BarEnvelope]:
-        """Build an envelope from stored bars, or ``None`` if none are stored.
+        """Build an envelope from stored bars, or ``None`` on a cache miss.
 
-        Returns ``None`` rather than an error when the store is empty: an empty
-        store is the normal first-run state, not a failure.
+        Returns ``None`` rather than an error whenever the store cannot answer
+        the request in full: an empty store is the normal first-run state, and
+        a request reaching past what has been fetched is a miss to be refilled
+        by the provider. Serving the stored slice for such a request would hand
+        a backtest a short dataset that looks complete, which is exactly the
+        half-dataset D-36 forbids.
         """
-        bars = self.store.read_bars(symbol, start=start_text, end=end_text)
+        bars = self.store.read_bars(symbol, start=start.isoformat(), end=end.isoformat())
         if bars.empty:
             return None
 
-        record = self.store.latest_provenance(symbol)
-        if record is None:
+        records = self.store.read_provenance(symbol)
+        if not records:
             # Bars without provenance cannot be attributed to a source, and an
             # unattributable dataset is exactly what D-36 forbids feeding a
             # backtest. Treat it as a cache miss so the next call re-fetches.
             logger.warning(f"{symbol}: stored bars have no provenance; ignoring cache")
             return None
 
-        # The stored provenance describes the fetch, which may have covered a
-        # wider range than this request; restate it for the slice actually
-        # served so the fingerprint matches the bars in hand.
+        # Non-empty is not the same as complete: a fetch of one month leaves
+        # bars that satisfy a read for ten years with a twenty-bar slice. The
+        # request is only a hit when a recorded fetch actually covered it.
+        if not coverage_contains(self._covered_ranges(records), start, end):
+            logger.info(
+                f"{symbol}: {start.isoformat()}..{end.isoformat()} extends beyond "
+                "stored coverage; refetching from the provider"
+            )
+            return None
+
+        record = records[-1]
         return self._build_envelope(
             symbol=symbol,
             bars=bars,
@@ -193,8 +270,64 @@ class BarRepository:
             timezone_name=timezone_name,
             source=record.source,
             fetched_at=record.fetched_at,
-            params={**record.params, "served_from": "store"},
+            params=self._served_params(record.params, bars),
         )
+
+    @staticmethod
+    def _covered_ranges(records: List[ProvenanceRecord]) -> List[Tuple[date, date]]:
+        """Date ranges the store has been filled for, one per recorded fetch.
+
+        A fetch covers the range it *asked* the provider for, not only the
+        dates that came back: a request ending on a holiday is still satisfied
+        by a fetch whose last bar is the Friday before. The recorded bar dates
+        widen that range when a provider returned more than was asked for, and
+        stand in for it entirely on a record whose params carry no range.
+        """
+        ranges: List[Tuple[date, date]] = []
+        for record in records:
+            starts = [
+                day
+                for day in (
+                    _parse_day(record.date_start),
+                    _parse_day(record.params.get("start")),
+                )
+                if day is not None
+            ]
+            ends = [
+                day
+                for day in (
+                    _parse_day(record.date_end),
+                    _parse_day(record.params.get("end")),
+                )
+                if day is not None
+            ]
+            if starts and ends:
+                ranges.append((min(starts), max(ends)))
+        return ranges
+
+    def _served_params(
+        self, fetch_params: Dict[str, Any], bars: pd.DataFrame
+    ) -> Dict[str, Any]:
+        """Restate a fetch's params for the bars actually served.
+
+        Copying them verbatim would describe the fetch rather than the slice in
+        hand: ``start``/``end`` would name a range the caller never received
+        and ``gap_report`` would list gaps outside it. So both are recomputed
+        on the served bars, and the range the provider was asked for is kept
+        under ``fetch_range`` so the audit trail survives (DOMAIN D-37).
+        """
+        dates = [str(value) for value in bars["date"].tolist()]
+        return {
+            **fetch_params,
+            "start": dates[0],
+            "end": dates[-1],
+            "gap_report": build_gap_report(dates, self.validator.gap_threshold_days),
+            "served_from": "store",
+            "fetch_range": {
+                "start": fetch_params.get("start"),
+                "end": fetch_params.get("end"),
+            },
+        }
 
     def _refresh(
         self,
@@ -218,7 +351,18 @@ class BarRepository:
         stock_data = self.source.fetch_price_history(ticker, start, end)
         source_name = getattr(stock_data, "source", "unknown")
 
-        raw = normalize_raw_frame(stock_data.data)
+        try:
+            raw = normalize_raw_frame(stock_data.data)
+        except BacktestDataError as error:
+            # A frame the provider shaped wrongly is bad input, not a store
+            # failure; reporting it as STORE_ERROR would send a caller looking
+            # at their SQLite file for a problem that is upstream of it.
+            return ErrorEnvelope(
+                symbol=symbol,
+                error_code=BacktestErrorCode.VALIDATION_FAILED,
+                message=f"{symbol}: provider frame is unusable: {error}",
+            )
+
         if raw.empty:
             return ErrorEnvelope(
                 symbol=symbol,
@@ -263,16 +407,29 @@ class BarRepository:
             )
         )
 
+        stored_bars = self.store.read_bars(
+            symbol,
+            start=str(adjusted["date"].iloc[0]),
+            end=str(adjusted["date"].iloc[-1]),
+        )
+        if stored_bars.empty:
+            return ErrorEnvelope(
+                symbol=symbol,
+                error_code=BacktestErrorCode.STORE_ERROR,
+                message=(
+                    f"{symbol}: {len(adjusted)} bars were written but none read "
+                    f"back from {self.store.db_path}"
+                ),
+            )
+
         envelope = self._build_envelope(
             symbol=symbol,
-            bars=self.store.read_bars(
-                symbol, start=str(adjusted["date"].iloc[0]), end=str(adjusted["date"].iloc[-1])
-            ),
+            bars=stored_bars,
             currency=currency,
             timezone_name=timezone_name,
             source=source_name,
             fetched_at=fetched_at,
-            params={**params, "served_from": "store"},
+            params=self._served_params(params, stored_bars),
         )
 
         # Read-after-write check: if what came back out of SQLite does not hash
@@ -326,9 +483,11 @@ class BarRepository:
 
 
 __all__ = [
+    "COVERAGE_TOLERANCE_DAYS",
     "DEFAULT_CURRENCY",
     "DEFAULT_TIMEZONE",
     "MIN_HISTORY_YEARS",
     "BarRepository",
+    "coverage_contains",
     "long_history_start",
 ]

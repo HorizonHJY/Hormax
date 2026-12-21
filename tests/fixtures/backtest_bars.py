@@ -99,6 +99,18 @@ def bars_with_negative_volume() -> pd.DataFrame:
     return _frame(rows)
 
 
+def bars_with_negative_adj_close() -> pd.DataFrame:
+    """Row 5 has a negative ``Adj Close`` while every raw price is fine.
+
+    The adjusted ``close`` is ``Adj Close`` verbatim, so this is the one way a
+    negative price reaches the store past a raw-column sign check.
+    """
+    rows = list(_CLEAN_ROWS)
+    date_, open_, high, low, close, volume, _adj = rows[5]
+    rows[5] = (date_, open_, high, low, close, volume, -1.0)
+    return _frame(rows)
+
+
 def bars_with_duplicate_date() -> pd.DataFrame:
     """Row 7's date repeated on row 8, with different prices."""
     rows = list(_CLEAN_ROWS)
@@ -148,6 +160,7 @@ __all__ = [
     "bars_with_high_violation",
     "bars_with_low_violation",
     "bars_with_missing_adj_close",
+    "bars_with_negative_adj_close",
     "bars_with_negative_price",
     "bars_with_negative_volume",
     "bars_with_zero_close",

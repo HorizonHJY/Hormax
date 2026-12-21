@@ -23,6 +23,7 @@ from tests.fixtures.backtest_bars import (
     bars_with_high_violation,
     bars_with_low_violation,
     bars_with_missing_adj_close,
+    bars_with_negative_adj_close,
     bars_with_negative_price,
     bars_with_negative_volume,
     bars_with_zero_close,
@@ -83,6 +84,18 @@ class TestRejections:
 
     def test_negative_price(self, validator: BarValidator) -> None:
         failure = validator.validate(SYMBOL, normalize_raw_frame(bars_with_negative_price()))
+
+        assert failure is not None
+        assert failure.error_code is BacktestErrorCode.VALIDATION_FAILED
+        assert "negative" in failure.message
+        assert failure.details["dates"] == ["2024-01-09"]
+
+    def test_negative_adj_close(self, validator: BarValidator) -> None:
+        # Every raw column is fine here; only the column that becomes the
+        # adjusted close is negative (DOMAIN D-36 无负价).
+        failure = validator.validate(
+            SYMBOL, normalize_raw_frame(bars_with_negative_adj_close())
+        )
 
         assert failure is not None
         assert failure.error_code is BacktestErrorCode.VALIDATION_FAILED
@@ -182,6 +195,12 @@ class TestGapReport:
         )
         assert build_gap_report(exactly_threshold) == []
         assert len(build_gap_report(["2024-01-02", "2024-01-10"])) == 1
+
+    def test_threshold_parameter_is_honoured(self) -> None:
+        weekend = ["2024-01-05", "2024-01-08"]
+
+        assert build_gap_report(weekend) == []
+        assert len(build_gap_report(weekend, gap_threshold_days=2)) == 1
 
     def test_custom_threshold_is_honoured(self) -> None:
         strict = BarValidator(gap_threshold_days=2)

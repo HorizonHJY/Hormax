@@ -41,6 +41,10 @@ logger = get_logger(__name__)
 # week is worth a human look.
 GAP_THRESHOLD_DAYS = 7
 
+# Columns that may never be negative. ``Adj Close`` belongs here even though it
+# is not a raw price column, because the adjusted ``close`` is taken from it.
+SIGN_CHECKED_COLUMNS = [*RAW_PRICE_COLUMNS, ADJ_CLOSE_COLUMN]
+
 # How many offending dates to name in an error. Enough to debug, bounded so a
 # wholly corrupt dataset cannot produce a megabyte-long message.
 _MAX_REPORTED_DATES = 10
@@ -60,11 +64,15 @@ def _count_weekdays_between(start: date, end: date) -> int:
     return int(sum(1 for stamp in span if stamp.weekday() < 5))
 
 
-def build_gap_report(dates: List[str]) -> List[Dict[str, Any]]:
+def build_gap_report(
+    dates: List[str], gap_threshold_days: int = GAP_THRESHOLD_DAYS
+) -> List[Dict[str, Any]]:
     """Report suspicious spacing between consecutive bar dates.
 
     Args:
         dates: Canonical ``YYYY-MM-DD`` dates, oldest first.
+        gap_threshold_days: Calendar-day span above which consecutive bars are
+            reported as a gap.
 
     Returns:
         One entry per gap with ``from``, ``to``, ``calendar_days`` and
@@ -74,7 +82,7 @@ def build_gap_report(dates: List[str]) -> List[Dict[str, Any]]:
     for previous, current in zip(dates, dates[1:]):
         start, end = _parse(previous), _parse(current)
         calendar_days = (end - start).days
-        if calendar_days > GAP_THRESHOLD_DAYS:
+        if calendar_days > gap_threshold_days:
             gaps.append(
                 {
                     "from": previous,
@@ -188,10 +196,13 @@ class BarValidator:
                 {"dates": null_price_dates[:_MAX_REPORTED_DATES]},
             )
 
+        # Adj Close is included: it becomes the adjusted ``close`` verbatim, so
+        # a negative one would land a negative price in the store even though
+        # every raw column was fine (DOMAIN D-36 无负价).
         negative_dates = [
             day
             for day, is_negative in zip(
-                dates, (raw[RAW_PRICE_COLUMNS] < 0).any(axis=1)
+                dates, (raw[SIGN_CHECKED_COLUMNS] < 0).any(axis=1)
             )
             if bool(is_negative)
         ]
@@ -246,33 +257,13 @@ class BarValidator:
                 {"dates": zero_close_dates[:_MAX_REPORTED_DATES]},
             )
 
-        self.last_gap_report = self._gap_report(dates)
+        self.last_gap_report = build_gap_report(dates, self.gap_threshold_days)
         if self.last_gap_report:
             logger.info(
                 f"{symbol}: {len(self.last_gap_report)} gap(s) over "
                 f"{self.gap_threshold_days} calendar days (non-fatal)"
             )
         return None
-
-    def _gap_report(self, dates: List[str]) -> List[Dict[str, Any]]:
-        """Build the gap report honouring this instance's threshold."""
-        if self.gap_threshold_days == GAP_THRESHOLD_DAYS:
-            return build_gap_report(dates)
-
-        gaps: List[Dict[str, Any]] = []
-        for previous, current in zip(dates, dates[1:]):
-            start, end = _parse(previous), _parse(current)
-            calendar_days = (end - start).days
-            if calendar_days > self.gap_threshold_days:
-                gaps.append(
-                    {
-                        "from": previous,
-                        "to": current,
-                        "calendar_days": calendar_days,
-                        "missing_weekdays": _count_weekdays_between(start, end),
-                    }
-                )
-        return gaps
 
     @staticmethod
     def _duplicate_dates(dates: List[str]) -> List[str]:
@@ -299,4 +290,9 @@ class BarValidator:
         )
 
 
-__all__ = ["GAP_THRESHOLD_DAYS", "BarValidator", "build_gap_report"]
+__all__ = [
+    "GAP_THRESHOLD_DAYS",
+    "SIGN_CHECKED_COLUMNS",
+    "BarValidator",
+    "build_gap_report",
+]

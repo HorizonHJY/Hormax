@@ -18,6 +18,7 @@ from hormax.exceptions import StockDataError
 from hormax.finance.backtest.bar_repository import (
     MIN_HISTORY_YEARS,
     BarRepository,
+    coverage_contains,
     long_history_start,
 )
 from hormax.finance.backtest.envelope import BAR_COLUMNS
@@ -200,6 +201,164 @@ class TestStoreFirst:
         assert result.is_error is False
 
 
+class TestStoreCoverage:
+    """A non-empty store is not a complete one (DOMAIN D-36: no half data).
+
+    Serving whatever happens to be stored for a range nobody fetched hands a
+    backtest a short series that looks whole, so coverage decides the hit, not
+    emptiness.
+    """
+
+    def test_wider_request_refetches_and_serves_the_whole_range(
+        self, db_path: Path
+    ) -> None:
+        early = clean_raw_bars().iloc[:5]  # 2024-01-02 .. 2024-01-08
+        source = FakeSource(frame=early)
+        repo = BarRepository(db_path, source=source)
+        first = repo.fetch(SYMBOL, date(2024, 1, 1), date(2024, 1, 8))
+        assert first.count == 5
+
+        source.frame = clean_raw_bars()
+        wide = repo.fetch(SYMBOL, date(2014, 1, 1), END)
+
+        assert len(source.calls) == 2
+        assert source.calls[1][1] == date(2014, 1, 1)
+        assert wide.is_error is False
+        assert wide.count == 20
+
+    def test_request_past_the_stored_end_refetches(self, db_path: Path) -> None:
+        source = FakeSource()
+        repo = BarRepository(db_path, source=source)
+        repo.fetch(SYMBOL, START, END)
+
+        repo.fetch(SYMBOL, START, date(2024, 4, 1))
+
+        assert len(source.calls) == 2
+
+    def test_narrower_request_is_served_from_the_store(self, db_path: Path) -> None:
+        source = FakeSource()
+        repo = BarRepository(db_path, source=source)
+        repo.fetch(SYMBOL, START, END)
+        source.calls.clear()
+
+        inside = repo.fetch(SYMBOL, date(2024, 1, 10), date(2024, 1, 19))
+
+        assert source.calls == []
+        assert inside.is_error is False
+        assert inside.count == 8
+        assert inside.bars["date"].tolist() == [
+            "2024-01-10",
+            "2024-01-11",
+            "2024-01-12",
+            "2024-01-15",
+            "2024-01-16",
+            "2024-01-17",
+            "2024-01-18",
+            "2024-01-19",
+        ]
+
+    def test_a_weekend_past_coverage_is_still_covered(self, db_path: Path) -> None:
+        # A request ending on a Saturday must not refetch a month of history
+        # just because no bar exists for it.
+        source = FakeSource()
+        repo = BarRepository(db_path, source=source)
+        repo.fetch(SYMBOL, START, END)  # Thu 2024-02-01
+        source.calls.clear()
+
+        result = repo.fetch(SYMBOL, START, date(2024, 2, 3))  # Sat
+
+        assert source.calls == []
+        assert result.is_error is False
+
+
+class TestCoverageContains:
+    def test_exact_range_is_covered(self) -> None:
+        ranges = [(date(2024, 1, 1), date(2024, 1, 31))]
+
+        assert coverage_contains(ranges, date(2024, 1, 1), date(2024, 1, 31)) is True
+
+    def test_range_starting_before_coverage_is_not(self) -> None:
+        ranges = [(date(2024, 1, 1), date(2024, 1, 31))]
+
+        assert coverage_contains(ranges, date(2014, 1, 1), date(2024, 1, 31)) is False
+
+    def test_adjoining_fetches_merge_into_one_stretch(self) -> None:
+        ranges = [
+            (date(2024, 1, 1), date(2024, 1, 31)),
+            (date(2024, 2, 1), date(2024, 2, 29)),
+        ]
+
+        assert coverage_contains(ranges, date(2024, 1, 15), date(2024, 2, 15)) is True
+
+    def test_distant_fetches_do_not_merge(self) -> None:
+        ranges = [
+            (date(2020, 1, 1), date(2020, 1, 31)),
+            (date(2024, 1, 1), date(2024, 1, 31)),
+        ]
+
+        assert coverage_contains(ranges, date(2020, 1, 15), date(2024, 1, 15)) is False
+
+    def test_nothing_stored_covers_nothing(self) -> None:
+        assert coverage_contains([], date(2024, 1, 1), date(2024, 1, 31)) is False
+
+
+class TestServedParamsDescribeTheServedBars:
+    """Params must describe the bars in hand, not the fetch they came from."""
+
+    def test_cached_envelope_dates_match_the_slice(self, db_path: Path) -> None:
+        repo = _repo(db_path)
+        repo.fetch(SYMBOL, START, END)
+
+        inside = repo.fetch(SYMBOL, date(2024, 1, 10), date(2024, 1, 19))
+
+        assert inside.provenance.params["start"] == "2024-01-10"
+        assert inside.provenance.params["end"] == "2024-01-19"
+        assert inside.provenance.date_start == "2024-01-10"
+        assert inside.provenance.date_end == "2024-01-19"
+
+    def test_cached_envelope_keeps_the_original_fetch_range(
+        self, db_path: Path
+    ) -> None:
+        repo = _repo(db_path)
+        repo.fetch(SYMBOL, START, END)
+
+        inside = repo.fetch(SYMBOL, date(2024, 1, 10), date(2024, 1, 19))
+
+        assert inside.provenance.params["fetch_range"] == {
+            "start": "2024-01-01",
+            "end": "2024-02-01",
+        }
+
+    def test_gap_report_is_recomputed_for_the_slice(self, db_path: Path) -> None:
+        source = FakeSource(frame=bars_with_gap())
+        repo = BarRepository(db_path, source=source)
+        whole = repo.fetch(SYMBOL, START, date(2024, 3, 1))
+        assert len(whole.gap_report) == 1
+
+        before_the_gap = repo.fetch(SYMBOL, START, date(2024, 1, 15))
+
+        assert before_the_gap.is_error is False
+        assert before_the_gap.gap_report == []
+
+    def test_fresh_envelope_dates_match_the_bars(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch(SYMBOL, START, END)
+
+        assert result.provenance.params["start"] == "2024-01-02"
+        assert result.provenance.params["end"] == "2024-01-29"
+        assert result.provenance.params["fetch_range"]["start"] == "2024-01-01"
+
+    def test_stored_provenance_keeps_the_requested_range(self, db_path: Path) -> None:
+        # The audit trail of *what was asked for* lives in the store; only the
+        # envelope restates the range for its slice.
+        repo = _repo(db_path)
+        repo.fetch(SYMBOL, START, END)
+
+        stored = repo.get_provenance(SYMBOL)[0]
+
+        assert stored.params["start"] == "2024-01-01"
+        assert stored.params["end"] == "2024-02-01"
+
+
 class TestErrorEnvelopes:
     def test_empty_symbol(self, db_path: Path) -> None:
         result = _repo(db_path).fetch("   ", START, END)
@@ -251,6 +410,18 @@ class TestErrorEnvelopes:
 
         assert result.is_error is True
         assert result.error_code is BacktestErrorCode.ADJ_CLOSE_MISSING
+
+    def test_unnormalisable_frame_is_not_a_store_error(self, db_path: Path) -> None:
+        # No DatetimeIndex and no date column: the provider frame cannot be
+        # read at all. That is bad input, not a broken SQLite file.
+        frame = clean_raw_bars().drop(columns=["date"]).reset_index(drop=True)
+        source = FakeSource(frame=frame)
+
+        result = BarRepository(db_path, source=source).fetch(SYMBOL, START, END)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.VALIDATION_FAILED
+        assert "unusable" in result.message
 
     def test_rejected_data_is_never_stored(self, db_path: Path) -> None:
         source = FakeSource(frame=bars_with_high_violation())
