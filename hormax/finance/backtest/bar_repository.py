@@ -128,6 +128,34 @@ def coverage_contains(
     return False
 
 
+def _bars_within(bars: pd.DataFrame, covered: Tuple[date, date]) -> bool:
+    """Does every served bar fall inside ``covered``?
+
+    :func:`coverage_contains` deliberately forgives a few days of shortfall at
+    either edge so a request ending on a holiday is not refetched for want of a
+    bar nobody traded. That slack is safe only while no *bar* lies outside the
+    record: a bar past the chosen record's own range was written by an earlier
+    fetch, possibly on a different adjustment basis, and serving it alongside
+    the record's bars is the stitched dataset D-36 forbids. So the slack is
+    kept for genuinely empty edges and withdrawn the moment it would let a
+    foreign bar through.
+
+    Args:
+        bars: The stored slice about to be served, oldest bar first.
+        covered: The range of the single provenance record vouching for it.
+
+    Returns:
+        ``True`` when the first and last served bar both sit inside ``covered``.
+    """
+    first_bar = _parse_day(bars["date"].iloc[0])
+    last_bar = _parse_day(bars["date"].iloc[-1])
+    if first_bar is None or last_bar is None:
+        # An unparseable bar date cannot be attributed to a fetch, so it cannot
+        # be vouched for either; treat it as a miss rather than guess.
+        return False
+    return covered[0] <= first_bar and last_bar <= covered[1]
+
+
 class BarRepository:
     """Fetches, validates, stores and serves adjusted day bars."""
 
@@ -278,13 +306,21 @@ class BarRepository:
         # overwritten on one basis (DOMAIN D-36: no half dataset — and no
         # patched-together one either).
         latest = self._latest_overlapping_record(records, start, end)
-        if latest is None or not coverage_contains([latest[1]], start, end):
+        if latest is None:
             logger.info(
                 f"{symbol}: {start.isoformat()}..{end.isoformat()} is not covered "
                 "by the latest overlapping fetch; refetching from the provider"
             )
             return None
-        record = latest[0]
+        record, covered = latest
+        if not coverage_contains([covered], start, end) or not _bars_within(
+            bars, covered
+        ):
+            logger.info(
+                f"{symbol}: {start.isoformat()}..{end.isoformat()} is not covered "
+                "by the latest overlapping fetch; refetching from the provider"
+            )
+            return None
         return self._build_envelope(
             symbol=symbol,
             bars=bars,

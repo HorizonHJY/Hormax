@@ -339,6 +339,70 @@ class TestStoreCoverage:
         assert result.bars["open"].iloc[9] == pytest.approx(105.5 / 4.0)
         assert result.bars["open"].iloc[9] / result.bars["close"].iloc[8] == pytest.approx(1.0)
 
+    def test_a_request_reaching_one_bar_past_a_refreshed_tail_refetches(
+        self, db_path: Path
+    ) -> None:
+        # Same setup as above, but the request starts 2024-01-12 -- three days
+        # before the refreshed tail record begins, which the coverage slack
+        # forgives. The store does hold a bar for 01-12, written by the first
+        # fetch on the old basis, so serving the tail record would hand back
+        # 105.5 next to 26.375. The bar past the record's own range is what
+        # makes this a miss, slack or not.
+        pre_split = clean_raw_bars()
+        post_split = clean_raw_bars()
+        for column in ("Open", "High", "Low", "Close", "Adj Close"):
+            post_split[column] = post_split[column] / 4.0
+
+        source = FakeSource(frame=pre_split)
+        repo = BarRepository(db_path, source=source)
+        repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 29))
+
+        source.frame = post_split.iloc[9:]
+        repo.fetch(SYMBOL, date(2024, 1, 15), date(2024, 1, 29), force_refresh=True)
+        assert len(source.calls) == 2
+
+        source.frame = post_split
+        result = repo.fetch(SYMBOL, date(2024, 1, 12), date(2024, 1, 29))
+
+        assert len(source.calls) == 3
+        assert source.calls[2][1:] == (date(2024, 1, 12), date(2024, 1, 29))
+        assert result.is_error is False
+        served = result.bars.set_index("date")
+        assert served.loc["2024-01-12", "close"] == pytest.approx(105.5 / 4.0)
+        assert served.loc["2024-01-15", "open"] == pytest.approx(105.5 / 4.0)
+
+    def test_a_request_reaching_past_a_refreshed_head_refetches(
+        self, db_path: Path
+    ) -> None:
+        # The mirror image: the head was force_refreshed up to 2024-01-23, and
+        # the request ends 01-26 -- inside the coverage slack, but the store's
+        # 01-24..01-26 bars are the first fetch's, on the old basis. The last
+        # served bar lying past the head record's range makes it a miss.
+        pre_split = clean_raw_bars()
+        post_split = clean_raw_bars()
+        for column in ("Open", "High", "Low", "Close", "Adj Close"):
+            post_split[column] = post_split[column] / 4.0
+
+        source = FakeSource(frame=pre_split)
+        repo = BarRepository(db_path, source=source)
+        repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 29))
+
+        source.frame = post_split.iloc[:16]  # through 2024-01-23
+        repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 23), force_refresh=True)
+        assert len(source.calls) == 2
+
+        source.frame = post_split
+        result = repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 26))
+
+        assert len(source.calls) == 3
+        assert source.calls[2][1:] == (date(2024, 1, 2), date(2024, 1, 26))
+        assert result.is_error is False
+        served = result.bars.set_index("date")
+        # Every served bar is on the new basis, the 01-24..01-26 ones included.
+        assert served.loc["2024-01-23", "close"] == pytest.approx(105.27 / 4.0)
+        assert served.loc["2024-01-24", "close"] == pytest.approx(105.47 / 4.0)
+        assert served.loc["2024-01-26", "close"] == pytest.approx(107.35 / 4.0)
+
 
 class TestCoverageContains:
     def test_exact_range_is_covered(self) -> None:
