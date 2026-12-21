@@ -301,6 +301,44 @@ class TestStoreCoverage:
         assert result.bars["open"].iloc[9] == pytest.approx(105.5 / 4.0)
         assert result.bars["open"].iloc[9] / result.bars["close"].iloc[8] == pytest.approx(1.0)
 
+    def test_force_refresh_of_a_tail_invalidates_the_full_range_record(
+        self, db_path: Path
+    ) -> None:
+        # The whole range was fetched once, then a 4:1 split made the caller
+        # force_refresh only the tail. The full-range record from the first
+        # fetch still *claims* to cover everything, but the bars under half of
+        # it were overwritten on the new basis. Serving that record would mix
+        # the two bases, so only the latest overlapping record decides the hit
+        # and this request refetches the whole range instead.
+        pre_split = clean_raw_bars()
+        post_split = clean_raw_bars()
+        for column in ("Open", "High", "Low", "Close", "Adj Close"):
+            post_split[column] = post_split[column] / 4.0
+
+        source = FakeSource(frame=pre_split)
+        repo = BarRepository(db_path, source=source)
+        first = repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 29))
+        assert first.count == 20
+        assert first.bars["close"].iloc[8] == pytest.approx(105.5)
+
+        source.frame = post_split.iloc[9:]
+        tail = repo.fetch(
+            SYMBOL, date(2024, 1, 15), date(2024, 1, 29), force_refresh=True
+        )
+        assert tail.is_error is False
+        assert len(source.calls) == 2
+
+        source.frame = post_split
+        result = repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 29))
+
+        assert len(source.calls) == 3
+        assert source.calls[2][1:] == (date(2024, 1, 2), date(2024, 1, 29))
+        assert result.is_error is False
+        assert result.count == 20
+        assert result.bars["close"].iloc[8] == pytest.approx(105.5 / 4.0)
+        assert result.bars["open"].iloc[9] == pytest.approx(105.5 / 4.0)
+        assert result.bars["open"].iloc[9] / result.bars["close"].iloc[8] == pytest.approx(1.0)
+
 
 class TestCoverageContains:
     def test_exact_range_is_covered(self) -> None:

@@ -106,10 +106,11 @@ def coverage_contains(
 ) -> bool:
     """Is ``[start, end]`` already inside one stretch of ``ranges``?
 
-    Callers checking the store must pass the ranges of a *single* provenance
-    record. Merging ranges from different fetches is unsafe: a split or
-    dividend between them means the two stretches have different adjustment
-    bases, so they cannot be treated as one continuous dataset.
+    Callers checking the store must pass the range of a *single* provenance
+    record, and specifically the latest one that overlaps the request. Merging
+    ranges from different fetches is unsafe: a split or dividend between them
+    means the two stretches have different adjustment bases, so they cannot be
+    treated as one continuous dataset.
 
     Args:
         ranges: Covered ``(start, end)`` pairs from one record, in any order.
@@ -244,6 +245,12 @@ class BarRepository:
         by the provider. Serving the stored slice for such a request would hand
         a backtest a short dataset that looks complete, which is exactly the
         half-dataset D-36 forbids.
+
+        Only the latest provenance record overlapping ``[start, end]`` decides
+        the hit, because it alone describes the bars the store holds for the
+        request right now; an earlier record covering more of the range was
+        partly overwritten by that fetch, possibly on a different adjustment
+        basis.
         """
         bars = self.store.read_bars(symbol, start=start.isoformat(), end=end.isoformat())
         if bars.empty:
@@ -257,23 +264,27 @@ class BarRepository:
             logger.warning(f"{symbol}: stored bars have no provenance; ignoring cache")
             return None
 
-        # A hit must come from ONE provenance record. Ranges from fetches made
-        # at different times must not be merged: a split or dividend between
-        # two fetches leaves the two stretches on different adjustment bases,
-        # and stitching them would fabricate a price jump (DOMAIN D-36: no
-        # half dataset — and no patched-together one either).
-        record = None
-        for candidate in reversed(records):
-            covered = self._record_range(candidate)
-            if covered is not None and coverage_contains([covered], start, end):
-                record = candidate
-                break
-        if record is None:
+        # A hit must come from ONE provenance record, and it must be the
+        # LATEST fetch that touches the request. Ranges from fetches made at
+        # different times must not be merged: a split or dividend between two
+        # fetches leaves the two stretches on different adjustment bases, and
+        # stitching them would fabricate a price jump. Older records must not
+        # be fallen back on either, even when one covers the whole request by
+        # itself: a later force_refresh over part of the range overwrote those
+        # bars on a new basis, so the old record's coverage describes bars that
+        # no longer exist as it recorded them, and serving it would hand back
+        # the two bases mixed together. Looking only at the latest overlapping
+        # record makes such a request miss, so the whole range is refetched and
+        # overwritten on one basis (DOMAIN D-36: no half dataset — and no
+        # patched-together one either).
+        latest = self._latest_overlapping_record(records, start, end)
+        if latest is None or not coverage_contains([latest[1]], start, end):
             logger.info(
                 f"{symbol}: {start.isoformat()}..{end.isoformat()} is not covered "
-                "by a single recorded fetch; refetching from the provider"
+                "by the latest overlapping fetch; refetching from the provider"
             )
             return None
+        record = latest[0]
         return self._build_envelope(
             symbol=symbol,
             bars=bars,
@@ -283,6 +294,33 @@ class BarRepository:
             fetched_at=record.fetched_at,
             params=self._served_params(record.params, bars),
         )
+
+    @staticmethod
+    def _latest_overlapping_record(
+        records: List[ProvenanceRecord], start: date, end: date
+    ) -> Optional[Tuple[ProvenanceRecord, Tuple[date, date]]]:
+        """The most recent recorded fetch whose range touches ``[start, end]``.
+
+        Provenance is appended in fetch order, so the last record overlapping a
+        request is the one that wrote the bars currently under at least part of
+        it. Any earlier record either describes bars that fetch has since
+        overwritten or a stretch on a different adjustment basis, so it cannot
+        vouch for what is in the store now.
+
+        Args:
+            records: Provenance for the symbol, oldest fetch first.
+            start: Inclusive start of the requested range.
+            end: Inclusive end of the requested range.
+
+        Returns:
+            The record and the range it covers, or ``None`` when no recorded
+            fetch overlaps the request.
+        """
+        for candidate in reversed(records):
+            covered = BarRepository._record_range(candidate)
+            if covered is not None and covered[0] <= end and start <= covered[1]:
+                return candidate, covered
+        return None
 
     @staticmethod
     def _record_range(record: ProvenanceRecord) -> Optional[Tuple[date, date]]:
