@@ -1,0 +1,312 @@
+"""BarRepository: the single integration point (DOMAIN D-36, D-37).
+
+Entirely offline. The fake source below replaces ``StockDataSource`` so no test
+in this file can reach the network; a real fetch would make these tests depend
+on a provider's current data and stop being reproducible.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import List, Optional
+
+import pandas as pd
+import pytest
+
+from hormax.exceptions import StockDataError
+from hormax.finance.backtest.bar_repository import (
+    MIN_HISTORY_YEARS,
+    BarRepository,
+    long_history_start,
+)
+from hormax.finance.backtest.envelope import BAR_COLUMNS
+from hormax.finance.backtest.error_codes import BacktestErrorCode
+from hormax.finance.stocks.entities import StockData, Ticker
+from tests.fixtures.backtest_bars import (
+    SYMBOL,
+    bars_with_duplicate_date,
+    bars_with_gap,
+    bars_with_high_violation,
+    bars_with_missing_adj_close,
+    clean_raw_bars,
+    clean_raw_bars_indexed,
+)
+
+
+class FakeSource:
+    """Offline stand-in for ``StockDataSource``.
+
+    Records every call so a test can prove the store short-circuited a fetch
+    rather than inferring it from timing.
+    """
+
+    def __init__(
+        self,
+        frame: Optional[pd.DataFrame] = None,
+        error: Optional[Exception] = None,
+        source_name: str = "fixture",
+    ) -> None:
+        self.frame = frame if frame is not None else clean_raw_bars_indexed()
+        self.error = error
+        self.source_name = source_name
+        self.calls: List[tuple] = []
+
+    def fetch_price_history(
+        self, ticker: Ticker, start_date: date, end_date: date
+    ) -> StockData:
+        self.calls.append((ticker.symbol, start_date, end_date))
+        if self.error is not None:
+            raise self.error
+        frame = self.frame.copy()
+        if not isinstance(frame.index, pd.DatetimeIndex) and "date" in frame.columns:
+            frame = frame.set_index(pd.DatetimeIndex(pd.to_datetime(frame["date"])))
+            frame = frame.drop(columns=["date"])
+        return StockData(
+            ticker=ticker,
+            data=frame,
+            retrieved_at=datetime.now(timezone.utc),
+            source=self.source_name,
+        )
+
+
+START = date(2024, 1, 1)
+END = date(2024, 2, 1)
+
+
+@pytest.fixture()
+def db_path(tmp_path: Path) -> Path:
+    return tmp_path / "bars.sqlite"
+
+
+def _repo(db_path: Path, source: Optional[FakeSource] = None) -> BarRepository:
+    return BarRepository(db_path, source=source or FakeSource())
+
+
+class TestSuccessfulFetch:
+    def test_returns_a_bar_envelope(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch(SYMBOL, START, END)
+
+        assert result.is_error is False
+        assert result.symbol == SYMBOL
+        assert result.count == 20
+        assert result.currency == "USD"
+        assert result.timezone == "America/New_York"
+        assert result.source == "fixture"
+
+    def test_bars_are_canonical_and_oldest_first(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch(SYMBOL, START, END)
+
+        assert list(result.bars.columns) == BAR_COLUMNS
+        assert result.bars["date"].tolist() == sorted(result.bars["date"].tolist())
+
+    def test_bars_are_adjusted(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch(SYMBOL, START, END)
+
+        dividend = result.bars[result.bars["date"] == "2024-01-16"].iloc[0]
+        assert dividend["close"] == pytest.approx(103.48)
+        assert dividend["raw_close"] == pytest.approx(104.0)
+        assert dividend["open"] < 104.4  # ratio applied to Open too
+
+    def test_data_is_landed_in_the_store(self, db_path: Path) -> None:
+        repo = _repo(db_path)
+
+        repo.fetch(SYMBOL, START, END)
+
+        assert repo.store.count_bars(SYMBOL, "2024-01-02", "2024-01-29") == 20
+        assert db_path.exists()
+
+    def test_provenance_is_recorded(self, db_path: Path) -> None:
+        repo = _repo(db_path)
+
+        result = repo.fetch(SYMBOL, START, END)
+
+        records = repo.get_provenance(SYMBOL)
+        assert len(records) == 1
+        record = records[0]
+        assert record.source == "fixture"
+        assert record.bar_count == 20
+        assert record.date_start == "2024-01-02"
+        assert record.date_end == "2024-01-29"
+        assert record.content_sha256 == result.fingerprint
+        assert record.params["auto_adjust"] is False
+        assert record.params["interval"] == "1d"
+        assert record.fetched_at  # ISO 8601 UTC
+
+    def test_symbol_is_normalised(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch("  test  ", START, END)
+
+        assert result.symbol == "TEST"
+
+
+class TestStoreFirst:
+    def test_second_call_does_not_hit_the_source(self, db_path: Path) -> None:
+        source = FakeSource()
+        repo = BarRepository(db_path, source=source)
+
+        repo.fetch(SYMBOL, START, END)
+        repo.fetch(SYMBOL, START, END)
+
+        assert len(source.calls) == 1
+
+    def test_cached_fingerprint_matches_the_fetched_one(self, db_path: Path) -> None:
+        repo = _repo(db_path)
+
+        first = repo.fetch(SYMBOL, START, END)
+        second = repo.fetch(SYMBOL, START, END)
+
+        assert second.fingerprint == first.fingerprint
+
+    def test_cached_call_is_served_from_the_store(self, db_path: Path) -> None:
+        repo = _repo(db_path)
+        repo.fetch(SYMBOL, START, END)
+
+        second = repo.fetch(SYMBOL, START, END)
+
+        assert second.provenance.params["served_from"] == "store"
+
+    def test_force_refresh_refetches(self, db_path: Path) -> None:
+        source = FakeSource()
+        repo = BarRepository(db_path, source=source)
+        repo.fetch(SYMBOL, START, END)
+
+        repo.fetch(SYMBOL, START, END, force_refresh=True)
+
+        assert len(source.calls) == 2
+        assert len(repo.get_provenance(SYMBOL)) == 2
+
+    def test_refetching_identical_data_keeps_the_fingerprint(self, db_path: Path) -> None:
+        repo = _repo(db_path)
+
+        first = repo.fetch(SYMBOL, START, END)
+        again = repo.fetch(SYMBOL, START, END, force_refresh=True)
+
+        assert again.fingerprint == first.fingerprint
+
+    def test_bars_without_provenance_are_not_served_from_cache(self, db_path: Path) -> None:
+        # Bars nobody can attribute to a source must not reach a backtest.
+        source = FakeSource()
+        repo = BarRepository(db_path, source=source)
+        repo.store.write_bars(
+            SYMBOL, repo.fetch(SYMBOL, START, END, force_refresh=True).bars
+        )
+        source.calls.clear()
+        with repo.store._connect() as connection:
+            connection.execute("DELETE FROM provenance WHERE symbol = ?", (SYMBOL,))
+
+        result = repo.fetch(SYMBOL, START, END)
+
+        assert len(source.calls) == 1
+        assert result.is_error is False
+
+
+class TestErrorEnvelopes:
+    def test_empty_symbol(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch("   ", START, END)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.SYMBOL_INVALID
+
+    def test_oversized_symbol(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch("THIS-IS-FAR-TOO-LONG", START, END)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.SYMBOL_INVALID
+
+    def test_reversed_date_range(self, db_path: Path) -> None:
+        result = _repo(db_path).fetch(SYMBOL, END, START)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.DATE_RANGE_INVALID
+
+    def test_provider_failure_becomes_fetch_failed(self, db_path: Path) -> None:
+        source = FakeSource(error=StockDataError("ticker delisted"))
+
+        result = BarRepository(db_path, source=source).fetch(SYMBOL, START, END)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.FETCH_FAILED
+        assert "delisted" in result.message
+
+    def test_bad_high_becomes_validation_failed(self, db_path: Path) -> None:
+        source = FakeSource(frame=bars_with_high_violation())
+
+        result = BarRepository(db_path, source=source).fetch(SYMBOL, START, END)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.VALIDATION_FAILED
+
+    def test_duplicate_date_becomes_validation_failed(self, db_path: Path) -> None:
+        source = FakeSource(frame=bars_with_duplicate_date())
+
+        result = BarRepository(db_path, source=source).fetch(SYMBOL, START, END)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.VALIDATION_FAILED
+
+    def test_null_adj_close_becomes_adj_close_missing(self, db_path: Path) -> None:
+        source = FakeSource(frame=bars_with_missing_adj_close())
+
+        result = BarRepository(db_path, source=source).fetch(SYMBOL, START, END)
+
+        assert result.is_error is True
+        assert result.error_code is BacktestErrorCode.ADJ_CLOSE_MISSING
+
+    def test_rejected_data_is_never_stored(self, db_path: Path) -> None:
+        source = FakeSource(frame=bars_with_high_violation())
+        repo = BarRepository(db_path, source=source)
+
+        repo.fetch(SYMBOL, START, END)
+
+        assert repo.store.read_bars(SYMBOL).empty
+        assert repo.get_provenance(SYMBOL) == []
+
+
+class TestGapReportIsNonFatal:
+    def test_gap_is_reported_but_data_is_served(self, db_path: Path) -> None:
+        source = FakeSource(frame=bars_with_gap())
+
+        result = BarRepository(db_path, source=source).fetch(SYMBOL, START, date(2024, 3, 1))
+
+        assert result.is_error is False
+        assert len(result.gap_report) == 1
+        assert result.gap_report[0]["from"] == "2024-01-15"
+        assert result.provenance.params["gap_report_basis"].startswith("calendar spacing")
+
+
+class TestExport:
+    def test_parquet_export(self, db_path: Path, tmp_path: Path) -> None:
+        repo = _repo(db_path)
+        repo.fetch(SYMBOL, START, END)
+
+        written = repo.export_parquet(SYMBOL, tmp_path / f"{SYMBOL}.parquet")
+
+        assert written.exists()
+        assert len(pd.read_parquet(written)) == 20
+
+
+class TestLongHistoryDefault:
+    def test_default_span_is_ten_years(self) -> None:
+        assert MIN_HISTORY_YEARS >= 10
+        assert long_history_start(date(2026, 12, 21)) == date(2016, 12, 21)
+
+    def test_leap_day_is_clamped(self) -> None:
+        assert long_history_start(date(2024, 2, 29), years=1) == date(2023, 2, 28)
+
+    def test_years_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="at least 1"):
+            long_history_start(date(2026, 12, 21), years=0)
+
+
+class TestNoNetworkByDefault:
+    def test_default_source_is_unadjusted(self, db_path: Path) -> None:
+        # auto_adjust must be False or there is no raw Close to build the
+        # DOMAIN D-36 ratio from. Constructed, never called.
+        repo = BarRepository(db_path)
+
+        assert repo.source.auto_adjust is False
+
+    def test_fixture_frame_covers_the_adjustment_case(self) -> None:
+        raw = clean_raw_bars()
+
+        assert (raw["Adj Close"] < raw["Close"]).any()

@@ -51,3 +51,9 @@ class CacheError(HormaxError):
     """Raised when cache operations fail."""
 
     pass
+
+
+class BacktestDataError(HormaxError):
+    """Raised when the backtest data layer encounters an unrecoverable error."""
+
+    pass
