@@ -106,8 +106,13 @@ def coverage_contains(
 ) -> bool:
     """Is ``[start, end]`` already inside one stretch of ``ranges``?
 
+    Callers checking the store must pass the ranges of a *single* provenance
+    record. Merging ranges from different fetches is unsafe: a split or
+    dividend between them means the two stretches have different adjustment
+    bases, so they cannot be treated as one continuous dataset.
+
     Args:
-        ranges: Covered ``(start, end)`` pairs, in any order.
+        ranges: Covered ``(start, end)`` pairs from one record, in any order.
         start: Inclusive start of the requested range.
         end: Inclusive end of the requested range.
         tolerance_days: Shortfall at either edge still counted as covered.
@@ -252,17 +257,23 @@ class BarRepository:
             logger.warning(f"{symbol}: stored bars have no provenance; ignoring cache")
             return None
 
-        # Non-empty is not the same as complete: a fetch of one month leaves
-        # bars that satisfy a read for ten years with a twenty-bar slice. The
-        # request is only a hit when a recorded fetch actually covered it.
-        if not coverage_contains(self._covered_ranges(records), start, end):
+        # A hit must come from ONE provenance record. Ranges from fetches made
+        # at different times must not be merged: a split or dividend between
+        # two fetches leaves the two stretches on different adjustment bases,
+        # and stitching them would fabricate a price jump (DOMAIN D-36: no
+        # half dataset — and no patched-together one either).
+        record = None
+        for candidate in reversed(records):
+            covered = self._record_range(candidate)
+            if covered is not None and coverage_contains([covered], start, end):
+                record = candidate
+                break
+        if record is None:
             logger.info(
-                f"{symbol}: {start.isoformat()}..{end.isoformat()} extends beyond "
-                "stored coverage; refetching from the provider"
+                f"{symbol}: {start.isoformat()}..{end.isoformat()} is not covered "
+                "by a single recorded fetch; refetching from the provider"
             )
             return None
-
-        record = records[-1]
         return self._build_envelope(
             symbol=symbol,
             bars=bars,
@@ -274,8 +285,8 @@ class BarRepository:
         )
 
     @staticmethod
-    def _covered_ranges(records: List[ProvenanceRecord]) -> List[Tuple[date, date]]:
-        """Date ranges the store has been filled for, one per recorded fetch.
+    def _record_range(record: ProvenanceRecord) -> Optional[Tuple[date, date]]:
+        """The date range one recorded fetch covers.
 
         A fetch covers the range it *asked* the provider for, not only the
         dates that came back: a request ending on a holiday is still satisfied
@@ -283,27 +294,25 @@ class BarRepository:
         widen that range when a provider returned more than was asked for, and
         stand in for it entirely on a record whose params carry no range.
         """
-        ranges: List[Tuple[date, date]] = []
-        for record in records:
-            starts = [
-                day
-                for day in (
-                    _parse_day(record.date_start),
-                    _parse_day(record.params.get("start")),
-                )
-                if day is not None
-            ]
-            ends = [
-                day
-                for day in (
-                    _parse_day(record.date_end),
-                    _parse_day(record.params.get("end")),
-                )
-                if day is not None
-            ]
-            if starts and ends:
-                ranges.append((min(starts), max(ends)))
-        return ranges
+        starts = [
+            day
+            for day in (
+                _parse_day(record.date_start),
+                _parse_day(record.params.get("start")),
+            )
+            if day is not None
+        ]
+        ends = [
+            day
+            for day in (
+                _parse_day(record.date_end),
+                _parse_day(record.params.get("end")),
+            )
+            if day is not None
+        ]
+        if starts and ends:
+            return min(starts), max(ends)
+        return None
 
     def _served_params(
         self, fetch_params: Dict[str, Any], bars: pd.DataFrame

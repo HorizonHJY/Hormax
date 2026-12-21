@@ -52,7 +52,7 @@ from hormax.finance.backtest.engine import (
 )
 from hormax.finance.backtest.envelope import BAR_COLUMNS, BarEnvelope, ErrorEnvelope
 from hormax.finance.backtest.error_codes import BacktestErrorCode
-from hormax.finance.backtest.patterns import (
+from hormax.finance.patterns import (
     DEFAULT_CONSECUTIVE_DAYS,
     consecutive_up_factory,
     consecutive_up_signal,

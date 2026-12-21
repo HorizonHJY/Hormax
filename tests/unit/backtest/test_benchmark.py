@@ -19,7 +19,7 @@ from hormax.finance.backtest.engine import (
     run_backtest,
     summarize,
 )
-from hormax.finance.backtest.patterns import consecutive_up_signal
+from hormax.finance.patterns import consecutive_up_signal
 from tests.fixtures.engine_bars import (
     SYMBOL,
     error_envelope,

@@ -270,6 +270,37 @@ class TestStoreCoverage:
         assert source.calls == []
         assert result.is_error is False
 
+    def test_split_between_fetches_forces_a_full_refetch(
+        self, db_path: Path
+    ) -> None:
+        # A 4:1 split landed between two fetches. Bars stored before it are on
+        # the old adjustment basis (105.5), bars stored after it on the new one
+        # (26.4). A request spanning both must not stitch the two stretches: it
+        # refetches the whole range so the prices share one adjustment basis.
+        pre_split = clean_raw_bars()
+        post_split = clean_raw_bars()
+        for column in ("Open", "High", "Low", "Close", "Adj Close"):
+            post_split[column] = post_split[column] / 4.0
+
+        source = FakeSource(frame=pre_split.iloc[:9])
+        repo = BarRepository(db_path, source=source)
+        repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 12))
+
+        source.frame = post_split.iloc[9:]
+        repo.fetch(SYMBOL, date(2024, 1, 15), date(2024, 1, 29))
+        assert len(source.calls) == 2
+
+        source.frame = post_split
+        result = repo.fetch(SYMBOL, date(2024, 1, 2), date(2024, 1, 29))
+
+        assert len(source.calls) == 3
+        assert source.calls[2][1:] == (date(2024, 1, 2), date(2024, 1, 29))
+        assert result.is_error is False
+        assert result.count == 20
+        assert result.bars["close"].iloc[8] == pytest.approx(105.5 / 4.0)
+        assert result.bars["open"].iloc[9] == pytest.approx(105.5 / 4.0)
+        assert result.bars["open"].iloc[9] / result.bars["close"].iloc[8] == pytest.approx(1.0)
+
 
 class TestCoverageContains:
     def test_exact_range_is_covered(self) -> None:

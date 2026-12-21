@@ -11,7 +11,7 @@ contract: row ``t`` of the output may depend only on rows ``0..t`` of the input.
 
 from __future__ import annotations
 
-from hormax.finance.backtest.patterns.consecutive_up import (
+from hormax.finance.patterns.consecutive_up import (
     DEFAULT_CONSECUTIVE_DAYS,
     consecutive_up_factory,
     consecutive_up_signal,

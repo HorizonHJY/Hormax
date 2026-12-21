@@ -43,7 +43,7 @@ from hormax.finance.backtest.stats import (
 # per bar: True means "confirmed at this bar's close". The contract the engine
 # cannot check is that row ``t`` of the output may depend only on rows ``0..t``
 # of the input — a function that peeks ahead produces a beautiful, worthless
-# backtest. Pattern functions live in ``hormax.finance.backtest.patterns``.
+# backtest. Pattern functions live in ``hormax.finance.patterns``.
 SignalFn = Callable[[pd.DataFrame], pd.Series]
 
 # DOMAIN D-33: one trade may take at most 5% of the trailing average volume.

@@ -9,7 +9,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from hormax.finance.backtest.patterns import (
+from hormax.finance.patterns import (
     DEFAULT_CONSECUTIVE_DAYS,
     consecutive_up_factory,
     consecutive_up_signal,

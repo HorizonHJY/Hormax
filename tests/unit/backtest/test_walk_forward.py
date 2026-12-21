@@ -9,7 +9,7 @@ import pytest
 
 from hormax.exceptions import BacktestDataError
 from hormax.finance.backtest.engine import BacktestConfig, SignalFn, Summary, run_backtest
-from hormax.finance.backtest.patterns import consecutive_up_factory, consecutive_up_signal
+from hormax.finance.patterns import consecutive_up_factory, consecutive_up_signal
 from hormax.finance.backtest.walk_forward import (
     SEGMENT_HOLDOUT,
     SEGMENT_TEST,
