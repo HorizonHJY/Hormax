@@ -26,13 +26,29 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from hormax.exceptions import BacktestDataError
-from hormax.finance.backtest.engine import BacktestConfig, SignalFn, Summary, run_backtest
+from hormax.finance.backtest.engine import BacktestConfig, SignalFn, run_backtest
 from hormax.finance.backtest.envelope import BarEnvelope, ErrorEnvelope
 
 # Builds a signal from one parameter set, e.g. ``{"n": 3}`` -> a 3-up signal.
 # Parameter selection needs to construct a signal per candidate, which a bare
 # SignalFn cannot express.
 SignalFactory = Callable[[Mapping[str, Any]], SignalFn]
+
+# How a segment is backtested. ``run_backtest`` is the default; the event-exit
+# engine supplies its own through
+# :func:`~hormax.finance.backtest.event_engine.event_runner`. Pinning this as a
+# parameter rather than hard-coding the call is what lets D-38's split cover a
+# second exit style without a second copy of the segment loop, in which the
+# hold-out guarantee would have to be established all over again.
+Runner = Callable[..., Tuple[List[Any], Any]]
+
+# What a runner reports. ``run_backtest`` returns a
+# :class:`~hormax.finance.backtest.engine.Summary`; the
+# event-exit engine returns an ``EventSummary`` carrying the same D-34 numbers
+# on ``.base``. Typed loosely because walk-forward reads it only through
+# :func:`_score`, which unwraps ``.base`` when it is there; a tighter
+# annotation here would be a lie about one of the two cases.
+SegmentSummary = Any
 
 # Candidate parameter sets, tried in order. Order is the documented tie-break.
 ParamGrid = Sequence[Mapping[str, Any]]
@@ -91,7 +107,10 @@ class SegmentResult:
             :data:`SEGMENT_HOLDOUT`.
         start_date: First bar of the segment, ``YYYY-MM-DD``.
         end_date: Last bar of the segment, ``YYYY-MM-DD``.
-        summary: The D-34/D-35 report for this segment alone.
+        summary: The D-34/D-35 report for this segment alone. With a custom
+            ``runner`` this is whatever that runner reports — the event-exit
+            engine's ``EventSummary``, for instance, which keeps the D-34
+            numbers on ``.base``.
         params: Parameters used. Empty when a single signal was passed with no
             grid to choose from.
         params_frozen: True when these parameters were chosen on an *earlier*
@@ -104,7 +123,7 @@ class SegmentResult:
     kind: str
     start_date: str
     end_date: str
-    summary: Summary
+    summary: SegmentSummary
     params: Dict[str, Any] = field(default_factory=dict)
     params_frozen: bool = False
     candidates_evaluated: int = 0
@@ -130,11 +149,17 @@ def _slice_envelope(envelope: BarEnvelope, start: int, stop: int) -> BarEnvelope
     return replace(envelope, bars=bars, count=len(bars))
 
 
-def _score(summary: Summary, metric: str) -> float:
+def _score(summary: SegmentSummary, metric: str) -> float:
     """Score a training summary, with an empty sample ranked last.
 
+    A report that wraps the D-34 numbers — the event-exit ``EventSummary`` — is
+    unwrapped through ``.base`` first, so one selection rule covers both exit
+    styles and a parameter chosen under event exits is chosen on exactly the
+    same metric as one chosen under fixed holds.
+
     Args:
-        summary: The training-segment report.
+        summary: The training-segment report, or anything carrying one on
+            ``.base``.
         metric: One of :data:`SELECTION_METRICS`.
 
     Returns:
@@ -146,6 +171,9 @@ def _score(summary: Summary, metric: str) -> float:
     """
     if metric not in SELECTION_METRICS:
         raise ValueError(f"Unknown selection_metric {metric!r}")
+
+    summary = getattr(summary, "base", summary)
+
     if summary.n_trades == 0:
         return float("-inf")
 
@@ -164,7 +192,9 @@ def select_params(
     param_grid: ParamGrid,
     config: BacktestConfig,
     metric: str = "win_rate",
-) -> Tuple[Dict[str, Any], Summary, int]:
+    *,
+    runner: Runner = run_backtest,
+) -> Tuple[Dict[str, Any], SegmentSummary, int]:
     """Choose the best parameter set on one training segment (DOMAIN D-38).
 
     Args:
@@ -174,6 +204,8 @@ def select_params(
             a rerun on the same data always picks the same parameters.
         config: Cost, sizing and sample settings, identical across candidates.
         metric: One of :data:`SELECTION_METRICS`.
+        runner: How each candidate is backtested; see :data:`Runner`. Defaults
+            to the fixed-hold engine.
 
     Returns:
         ``(params, train_summary, candidates_evaluated)``.
@@ -187,11 +219,11 @@ def select_params(
         raise BacktestDataError("Cannot select parameters: param_grid is empty")
 
     best_params: Dict[str, Any] = {}
-    best_summary: Optional[Summary] = None
+    best_summary: Optional[SegmentSummary] = None
     best_score = float("-inf")
 
     for candidate in param_grid:
-        _, summary = run_backtest(train_envelope, signal_factory(candidate), config)
+        _, summary = runner(train_envelope, signal_factory(candidate), config)
         candidate_score = _score(summary, metric)
         if best_summary is None or candidate_score > best_score:
             best_params, best_summary, best_score = dict(candidate), summary, candidate_score
@@ -208,6 +240,7 @@ def walk_forward(
     *,
     signal_factory: Optional[SignalFactory] = None,
     param_grid: Optional[ParamGrid] = None,
+    runner: Runner = run_backtest,
 ) -> List[SegmentResult]:
     """Run rolling train/test segments and a final untouched hold-out.
 
@@ -231,6 +264,11 @@ def walk_forward(
         wf_config: Segment lengths and training objective. Required.
         signal_factory: Builds a signal from a parameter set.
         param_grid: Candidate parameter sets.
+        runner: How every segment is backtested; see :data:`Runner`. Defaults
+            to the fixed-hold engine, so existing callers are unaffected. The
+            same runner evaluates training candidates, test segments and the
+            hold-out — comparing segments run by two different engines would
+            measure the engines, not the parameters.
 
     Returns:
         Segments in chronological order: ``train``/``test`` pairs, then one
@@ -282,7 +320,7 @@ def walk_forward(
         kind: str,
         start: int,
         stop: int,
-        summary: Summary,
+        summary: SegmentSummary,
         params: Mapping[str, Any],
         *,
         frozen: bool,
@@ -316,13 +354,14 @@ def walk_forward(
                 param_grid,
                 config,
                 metric=wf_config.selection_metric,
+                runner=runner,
             )
             segment_signal = signal_factory(frozen_params)
         else:
             assert signal_fn is not None
             candidates = 0
             segment_signal = signal_fn
-            _, train_summary = run_backtest(train_envelope, segment_signal, config)
+            _, train_summary = runner(train_envelope, segment_signal, config)
 
         results.append(
             segment(
@@ -336,7 +375,7 @@ def walk_forward(
             )
         )
 
-        _, test_summary = run_backtest(
+        _, test_summary = runner(
             _slice_envelope(envelope, train_stop, test_stop), segment_signal, config
         )
         results.append(
@@ -356,7 +395,7 @@ def walk_forward(
             signal_factory(frozen_params) if selecting else signal_fn  # type: ignore[misc]
         )
         assert holdout_signal is not None
-        _, holdout_summary = run_backtest(
+        _, holdout_summary = runner(
             _slice_envelope(envelope, holdout_start, total), holdout_signal, config
         )
         results.append(
@@ -409,7 +448,9 @@ __all__ = [
     "SEGMENT_TRAIN",
     "SELECTION_METRICS",
     "ParamGrid",
+    "Runner",
     "SegmentResult",
+    "SegmentSummary",
     "SignalFactory",
     "WalkForwardConfig",
     "bootstrap_confidence",

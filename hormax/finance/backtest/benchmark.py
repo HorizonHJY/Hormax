@@ -127,6 +127,69 @@ class BenchmarkComparison:
         ]
 
 
+def benchmark_returns(
+    envelope: Union[BarEnvelope, ErrorEnvelope],
+    config: BacktestConfig | None = None,
+) -> List[float]:
+    """Return one net return per tradable entry day (DOMAIN D-39).
+
+    Extracted from :func:`run_benchmark` because a **grouped** report cannot be
+    built from per-symbol summaries: pooling two symbols' win rates by averaging
+    them weights a 200-trade symbol the same as a 20-trade one. The group-level
+    baseline therefore concatenates the per-trade returns and computes the
+    statistics once, off this list.
+
+    Args:
+        envelope: A validated, adjusted :class:`BarEnvelope`.
+        config: Supplies ``hold_n``, ``commission_bps`` and ``slippage_bps``.
+            Sizing and liquidity settings are deliberately unused.
+
+    Returns:
+        Net returns in entry order, one per entry bar with a complete holding
+        period inside the window. Deliberately overlapping: the one-position
+        rule is a property of the strategy being measured, not of the yardstick.
+
+    Raises:
+        BacktestDataError: If ``envelope`` is an :class:`ErrorEnvelope`, or the
+            window is shorter than one complete holding period.
+    """
+    config = config or BacktestConfig()
+
+    if envelope.is_error:
+        raise BacktestDataError(
+            f"Cannot benchmark {envelope.symbol}: the data layer returned "
+            f"{getattr(envelope, 'error_code', 'an error')}"
+        )
+
+    assert isinstance(envelope, BarEnvelope)  # narrowed by is_error above
+    bars = envelope.bars
+    total = len(bars)
+    hold_n = config.hold_n
+
+    if total < hold_n:
+        raise BacktestDataError(
+            f"Cannot benchmark {envelope.symbol}: {total} bars cannot hold a "
+            f"{hold_n}-bar position"
+        )
+
+    opens = bars["open"].astype("float64").to_numpy()
+    closes = bars["close"].astype("float64").to_numpy()
+
+    slippage = config.slippage_bps / 10_000.0
+    commission = config.commission_bps / 10_000.0
+
+    returns: List[float] = []
+    for entry_idx in range(total - hold_n + 1):
+        exit_idx = entry_idx + hold_n - 1
+        entry_price = float(opens[entry_idx]) * (1.0 + slippage)
+        exit_price = float(closes[exit_idx]) * (1.0 - slippage)
+        buy_total = entry_price * (1.0 + commission)
+        sell_total = exit_price * (1.0 - commission)
+        returns.append(sell_total / buy_total - 1.0)
+
+    return returns
+
+
 def run_benchmark(
     envelope: Union[BarEnvelope, ErrorEnvelope],
     config: BacktestConfig | None = None,
@@ -153,39 +216,13 @@ def run_benchmark(
             window is shorter than one complete holding period.
     """
     config = config or BacktestConfig()
+    returns = benchmark_returns(envelope, config)
 
-    if envelope.is_error:
-        raise BacktestDataError(
-            f"Cannot benchmark {envelope.symbol}: the data layer returned "
-            f"{getattr(envelope, 'error_code', 'an error')}"
-        )
-
-    assert isinstance(envelope, BarEnvelope)  # narrowed by is_error above
+    assert isinstance(envelope, BarEnvelope)  # benchmark_returns rejected errors
     bars = envelope.bars
     total = len(bars)
     hold_n = config.hold_n
-
-    if total < hold_n:
-        raise BacktestDataError(
-            f"Cannot benchmark {envelope.symbol}: {total} bars cannot hold a "
-            f"{hold_n}-bar position"
-        )
-
     dates = bars["date"].astype(str).to_numpy()
-    opens = bars["open"].astype("float64").to_numpy()
-    closes = bars["close"].astype("float64").to_numpy()
-
-    slippage = config.slippage_bps / 10_000.0
-    commission = config.commission_bps / 10_000.0
-
-    returns: List[float] = []
-    for entry_idx in range(total - hold_n + 1):
-        exit_idx = entry_idx + hold_n - 1
-        entry_price = float(opens[entry_idx]) * (1.0 + slippage)
-        exit_price = float(closes[exit_idx]) * (1.0 - slippage)
-        buy_total = entry_price * (1.0 + commission)
-        sell_total = exit_price * (1.0 - commission)
-        returns.append(sell_total / buy_total - 1.0)
 
     wins = sum(1 for net_return in returns if net_return > 0.0)
     n_trades = len(returns)
@@ -273,6 +310,7 @@ __all__ = [
     "VERDICT_LAGS",
     "BenchmarkComparison",
     "BenchmarkSummary",
+    "benchmark_returns",
     "compare_to_benchmark",
     "run_benchmark",
 ]

@@ -2,11 +2,15 @@
 
 DOMAIN §12 fixes "连涨 3 天" as the *placeholder* signal whose only job is to
 prove the engine fills, holds, costs and counts correctly. It is not a strategy
-and no result produced with it says anything about the market. The real K-line
-patterns are decided in a later stage.
+and no result produced with it says anything about the market.
 
-Every function here obeys the :data:`~hormax.finance.backtest.engine.SignalFn`
-contract: row ``t`` of the output may depend only on rows ``0..t`` of the input.
+"放量底部" (:mod:`~hormax.finance.patterns.volume_base`) is the first real one.
+It returns a **price per bar** rather than a boolean, because an event-exit
+entry is defined by the bottom it is stopped against; see
+:data:`~hormax.finance.backtest.event_engine.SetupFn`.
+
+Every function here obeys the same no-lookahead contract: row ``t`` of the
+output may depend only on rows ``0..t`` of the input.
 """
 
 from __future__ import annotations
@@ -16,9 +20,27 @@ from hormax.finance.patterns.consecutive_up import (
     consecutive_up_factory,
     consecutive_up_signal,
 )
+from hormax.finance.patterns.volume_base import (
+    CONFIRM_FIRST_BREAKOUT,
+    CONFIRM_MODES,
+    CONFIRM_WINDOW_END,
+    DEFAULT_K_CONFIRM,
+    DEFAULT_N_LOW,
+    DEFAULT_V_MULT,
+    volume_base_factory,
+    volume_base_setup,
+)
 
 __all__ = [
+    "CONFIRM_FIRST_BREAKOUT",
+    "CONFIRM_MODES",
+    "CONFIRM_WINDOW_END",
     "DEFAULT_CONSECUTIVE_DAYS",
+    "DEFAULT_K_CONFIRM",
+    "DEFAULT_N_LOW",
+    "DEFAULT_V_MULT",
     "consecutive_up_factory",
     "consecutive_up_signal",
+    "volume_base_factory",
+    "volume_base_setup",
 ]
