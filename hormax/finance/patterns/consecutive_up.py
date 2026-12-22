@@ -8,11 +8,16 @@ overlapping signals that D-31's one-position rule has to reject.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 import pandas as pd
 
-from hormax.finance.backtest.engine import SignalFn
+if TYPE_CHECKING:  # pragma: no cover - import cycle guard
+    # Imported for typing only. ``hormax.finance.backtest`` re-exports the
+    # patterns, so importing the engine here at runtime would make importing
+    # a pattern module first fail on a half-built package. Annotations are
+    # postponed, so the alias is only ever needed by a type checker.
+    from hormax.finance.backtest.engine import SignalFn
 
 # DOMAIN §12 names "连涨 3 天" as the placeholder.
 DEFAULT_CONSECUTIVE_DAYS = 3
@@ -49,7 +54,7 @@ def consecutive_up_signal(bars: pd.DataFrame, n: int = DEFAULT_CONSECUTIVE_DAYS)
     return (run_length >= float(n)).fillna(False).astype(bool)
 
 
-def consecutive_up_factory(params: Mapping[str, Any]) -> SignalFn:
+def consecutive_up_factory(params: Mapping[str, Any]) -> "SignalFn":
     """Build a :data:`~...engine.SignalFn` from a parameter set.
 
     Lets :func:`~hormax.finance.backtest.walk_forward.walk_forward` select

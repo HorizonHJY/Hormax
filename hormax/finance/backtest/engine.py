@@ -25,7 +25,7 @@ speak one date representation instead of converting at each boundary.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Tuple, Union
+from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -93,6 +93,25 @@ class BacktestConfig:
             raise ValueError(f"trade_notional must be positive, got {self.trade_notional}")
         if self.min_samples < 0:
             raise ValueError(f"min_samples must be non-negative, got {self.min_samples}")
+
+
+class TradeLike(Protocol):
+    """The two fields :func:`summarize` reads off a trade.
+
+    Declared as a protocol so the D-34 statistics are computed by exactly one
+    function for every exit style: the fixed-hold :class:`Trade` and the
+    event-exit engine's ``EventTrade`` carry different fields but agree on what
+    a win is, and two independently written win-rate computations drifting
+    apart would make two reports incomparable while both still looking correct.
+    """
+
+    @property
+    def net_return(self) -> float:
+        """Return after commission and slippage on both legs."""
+
+    @property
+    def win(self) -> bool:
+        """``net_return > 0`` (DOMAIN D-34)."""
 
 
 @dataclass(frozen=True)
@@ -166,6 +185,64 @@ class Summary:
     liquidity_skip_reasons: Dict[str, int] = field(default_factory=dict)
 
 
+def size_shares(
+    t: int,
+    opens: np.ndarray,
+    volumes: np.ndarray,
+    config: BacktestConfig,
+) -> Tuple[int, float, Optional[str]]:
+    """Size one entry at the open of bar ``t + 1`` under DOMAIN D-33.
+
+    Extracted from :func:`run_backtest` so the fixed-hold engine and the
+    event-exit engine size and skip identically: a second copy of the
+    participation cap would eventually disagree about which signals were
+    tradable and make the two engines' samples incomparable.
+
+    The ADV window is the signal bar and the 19 before it, never a bar after
+    it. An oversized trade is skipped whole, never truncated, because a
+    truncated trade quietly changes the strategy being measured.
+
+    Args:
+        t: Positional index of the signal bar. The caller must already have
+            established that ``t + 1`` is inside the series; the tail filter
+            runs before sizing so each dropped signal lands in exactly one
+            counter.
+        opens: Open prices, one per bar.
+        volumes: Raw (unadjusted) volumes, one per bar (DOMAIN D-36).
+        config: Supplies slippage, notional and nothing else.
+
+    Returns:
+        ``(shares, entry_price, skip_reason)``. ``skip_reason`` is ``None`` on
+        a tradable entry and one of :data:`SKIP_NO_ADV_HISTORY`,
+        :data:`SKIP_NOTIONAL_TOO_SMALL` or :data:`SKIP_OVER_ADV_CAP`
+        otherwise, in which case ``shares`` is ``0``. ``entry_price`` is the
+        slippage-adjusted fill price, returned alongside the share count so
+        the two engines cannot disagree on the fill either.
+    """
+    # DOMAIN D-33: the ADV window is the signal bar and the 19 before it,
+    # never a bar after it. Too little history means no allowance at all.
+    window_start = t - (ADV_WINDOW_BARS - 1)
+    if window_start < 0:
+        return 0, 0.0, SKIP_NO_ADV_HISTORY
+    adv20 = float(volumes[window_start : t + 1].mean())
+
+    slippage = config.slippage_bps / 10_000.0
+    entry_price = float(opens[t + 1]) * (1.0 + slippage)
+    if entry_price <= 0.0:
+        return 0, entry_price, SKIP_NOTIONAL_TOO_SMALL
+
+    shares = int(config.trade_notional // entry_price)
+    if shares == 0:
+        return 0, entry_price, SKIP_NOTIONAL_TOO_SMALL
+
+    # Skipped whole, never truncated: a truncated trade would quietly
+    # change the strategy being measured (D-33).
+    if shares > int(adv20 * ADV_PARTICIPATION_CAP):
+        return 0, entry_price, SKIP_OVER_ADV_CAP
+
+    return shares, entry_price, None
+
+
 def signal_mask(bars: pd.DataFrame, signal_fn: SignalFn) -> np.ndarray:
     """Evaluate a signal function into a positional boolean array.
 
@@ -184,8 +261,18 @@ def signal_mask(bars: pd.DataFrame, signal_fn: SignalFn) -> np.ndarray:
     Raises:
         BacktestDataError: If the signal has a different length than the bars.
     """
-    raw = signal_fn(bars)
-    values = np.asarray(pd.Series(raw).fillna(False).to_numpy(), dtype=bool)
+    series = pd.Series(signal_fn(bars))
+    if series.dtype == bool:
+        mask = series
+    else:
+        # An event-exit setup returns prices with NaN gaps rather than booleans
+        # (see ``SetupFn``), and reading one as a signal is how the same entry
+        # gets a fixed-hold comparison. NaN means no signal; any other value
+        # means there is one. Filling NaN with ``False`` on a float series is
+        # what pandas is in the process of making an error, so the mask is
+        # built from ``notna`` instead.
+        mask = series.notna() & (series != 0)
+    values = np.asarray(mask.to_numpy(), dtype=bool)
 
     if values.shape[0] != len(bars):
         raise BacktestDataError(
@@ -279,28 +366,9 @@ def run_backtest(
             n_overlap_ignored += 1
             continue
 
-        # DOMAIN D-33: the ADV window is the signal bar and the 19 before it,
-        # never a bar after it. Too little history means no allowance at all.
-        window_start = t - (ADV_WINDOW_BARS - 1)
-        if window_start < 0:
-            skip(SKIP_NO_ADV_HISTORY)
-            continue
-        adv20 = float(volumes[window_start : t + 1].mean())
-
-        entry_price = float(opens[t + 1]) * (1.0 + slippage)
-        if entry_price <= 0.0:
-            skip(SKIP_NOTIONAL_TOO_SMALL)
-            continue
-
-        shares = int(config.trade_notional // entry_price)
-        if shares == 0:
-            skip(SKIP_NOTIONAL_TOO_SMALL)
-            continue
-
-        # Skipped whole, never truncated: a truncated trade would quietly
-        # change the strategy being measured (D-33).
-        if shares > int(adv20 * ADV_PARTICIPATION_CAP):
-            skip(SKIP_OVER_ADV_CAP)
+        shares, entry_price, skip_reason = size_shares(t, opens, volumes, config)
+        if skip_reason is not None:
+            skip(skip_reason)
             continue
 
         exit_price = float(closes[exit_idx]) * (1.0 - slippage)
@@ -338,7 +406,7 @@ def run_backtest(
 def summarize(
     *,
     symbol: str,
-    trades: List[Trade],
+    trades: Sequence[TradeLike],
     config: BacktestConfig,
     data_fingerprint: str,
     n_signals: int = 0,
@@ -353,7 +421,8 @@ def summarize(
 
     Args:
         symbol: The ticker the trades belong to.
-        trades: Completed trades, in exit order.
+        trades: Completed trades, in exit order. Any :class:`TradeLike` will
+            do, so the event-exit engine reports on the same terms.
         config: The configuration the trades were produced under.
         data_fingerprint: SHA-256 of the dataset (DOMAIN D-37).
         n_signals: Signals before filtering.
@@ -401,7 +470,9 @@ __all__ = [
     "SignalFn",
     "Summary",
     "Trade",
+    "TradeLike",
     "run_backtest",
     "signal_mask",
+    "size_shares",
     "summarize",
 ]

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from hormax.exceptions import BacktestDataError
 from hormax.finance.backtest.engine import BacktestConfig, SignalFn, Summary, run_backtest
+from hormax.finance.backtest.event_engine import EventSummary, ExitPolicy, event_runner
 from hormax.finance.patterns import consecutive_up_factory, consecutive_up_signal
 from hormax.finance.backtest.walk_forward import (
     SEGMENT_HOLDOUT,
@@ -16,6 +18,7 @@ from hormax.finance.backtest.walk_forward import (
     SEGMENT_TRAIN,
     SegmentResult,
     WalkForwardConfig,
+    _slice_envelope,
     bootstrap_confidence,
     select_params,
     walk_forward,
@@ -317,3 +320,105 @@ class TestSegmentResult:
         assert all(isinstance(s, SegmentResult) for s in segments)
         assert all(s.params == {} for s in segments)
         assert all(s.candidates_evaluated == 0 for s in segments)
+
+
+class TestCustomRunner:
+    """D-38's split, driven by the event-exit engine instead of fixed holds.
+
+    The point of the ``runner`` parameter is that the hold-out guarantee is
+    proved once: these tests check that a second exit style flows through the
+    same segment loop and the same selection rule, not that the loop works —
+    the tests above already pin that.
+    """
+
+    POLICY = ExitPolicy(take_profit=None, grace_days=0)
+    STOP_GRID: List[Mapping[str, Any]] = [{"drop": 0.005}, {"drop": 0.01}, {"drop": 0.02}]
+
+    @staticmethod
+    def _setup_factory(params: Mapping[str, Any]):
+        """A setup every 10 bars, stopped ``drop`` below that bar's close.
+
+        A parameterised stop distance is what gives selection something real to
+        choose between on a wavy series: the entries are identical across
+        candidates and only the exits move.
+        """
+        drop = float(params["drop"])
+
+        def setup(bars: pd.DataFrame) -> pd.Series:
+            closes = bars["close"].astype("float64").to_numpy()
+            values = np.full(len(bars), np.nan, dtype="float64")
+            for t in range(20, len(bars), 10):
+                values[t] = closes[t] * (1.0 - drop)
+            return pd.Series(values, index=bars.index, dtype="float64")
+
+        return setup
+
+    def test_segments_are_produced_by_the_event_engine(self) -> None:
+        envelope = _long_envelope()
+        wf_config = WalkForwardConfig(train_bars=60, test_bars=30, holdout_bars=40)
+
+        segments = walk_forward(
+            envelope,
+            self._setup_factory({"drop": 0.01}),
+            CONFIG,
+            wf_config,
+            runner=event_runner(self.POLICY),
+        )
+
+        assert [s.kind for s in segments[-3:]] == [
+            SEGMENT_TRAIN,
+            SEGMENT_TEST,
+            SEGMENT_HOLDOUT,
+        ]
+        assert all(isinstance(s.summary, EventSummary) for s in segments)
+        assert all(s.summary.policy == self.POLICY for s in segments)
+
+    def test_selection_reads_the_wrapped_d34_numbers(self) -> None:
+        """``_score`` unwraps ``.base``, so a parameter is chosen on exactly the
+        metric a fixed-hold run would be chosen on."""
+        envelope = _long_envelope()
+        runner = event_runner(self.POLICY)
+        train = _slice_envelope(envelope, 0, 60)
+
+        params, summary, candidates = select_params(
+            train,
+            self._setup_factory,
+            self.STOP_GRID,
+            CONFIG,
+            metric="avg_return",
+            runner=runner,
+        )
+
+        scores = {
+            float(candidate["drop"]): _metric_of(
+                runner(train, self._setup_factory(candidate), CONFIG)[1].base,
+                "avg_return",
+            )
+            for candidate in self.STOP_GRID
+        }
+        assert candidates == len(self.STOP_GRID)
+        assert float(params["drop"]) == max(scores, key=lambda key: scores[key])
+        assert summary.base.n_trades > 0
+
+    def test_test_segments_freeze_the_training_choice(self) -> None:
+        envelope = _long_envelope()
+        wf_config = WalkForwardConfig(
+            train_bars=60, test_bars=30, holdout_bars=40, selection_metric="avg_return"
+        )
+
+        segments = walk_forward(
+            envelope,
+            config=CONFIG,
+            wf_config=wf_config,
+            signal_factory=self._setup_factory,
+            param_grid=self.STOP_GRID,
+            runner=event_runner(self.POLICY),
+        )
+
+        pairs = [(s.kind, s.params, s.params_frozen) for s in segments]
+        for (train_kind, train_params, _), (test_kind, test_params, frozen) in zip(
+            pairs[::2], pairs[1::2]
+        ):
+            assert (train_kind, test_kind) == (SEGMENT_TRAIN, SEGMENT_TEST)
+            assert test_params == train_params
+            assert frozen is True
