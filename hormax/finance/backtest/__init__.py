@@ -126,7 +126,7 @@ from hormax.finance.backtest.provenance import (
 )
 from hormax.finance.backtest.random_entry import (
     RandomEntryControl,
-    entry_outcomes,
+    matched_entry_outcomes,
     random_entry_control,
 )
 from hormax.finance.backtest.signal_research import (
@@ -262,11 +262,11 @@ __all__ = [
     "consecutive_up_factory",
     "consecutive_up_signal",
     "detect_box_breakout",
-    "entry_outcomes",
     "event_runner",
     "fingerprint",
     "forward_returns",
     "long_history_start",
+    "matched_entry_outcomes",
     "max_drawdown",
     "normalize_raw_frame",
     "profit_loss_ratio",
