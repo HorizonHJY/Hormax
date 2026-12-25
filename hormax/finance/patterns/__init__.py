@@ -20,6 +20,14 @@ from hormax.finance.patterns.consecutive_up import (
     consecutive_up_factory,
     consecutive_up_signal,
 )
+from hormax.finance.patterns.qm_breakout import (
+    DEFAULT_QM_PARAMS,
+    QM_CONDITIONS,
+    qm_breakout_conditions,
+    qm_breakout_factory,
+    qm_breakout_setup,
+    unadjusted_close,
+)
 from hormax.finance.patterns.volume_base import (
     CONFIRM_FIRST_BREAKOUT,
     CONFIRM_MODES,
@@ -38,9 +46,15 @@ __all__ = [
     "DEFAULT_CONSECUTIVE_DAYS",
     "DEFAULT_K_CONFIRM",
     "DEFAULT_N_LOW",
+    "DEFAULT_QM_PARAMS",
     "DEFAULT_V_MULT",
+    "QM_CONDITIONS",
     "consecutive_up_factory",
     "consecutive_up_signal",
+    "qm_breakout_conditions",
+    "qm_breakout_factory",
+    "qm_breakout_setup",
+    "unadjusted_close",
     "volume_base_factory",
     "volume_base_setup",
 ]

@@ -15,10 +15,11 @@ is the caller's job.
 
 from hormax.finance.indicators.momentum import macd, rsi
 from hormax.finance.indicators.trend import moving_averages
-from hormax.finance.indicators.volatility import bollinger_bands
+from hormax.finance.indicators.volatility import average_daily_range, bollinger_bands
 from hormax.finance.indicators.volume import volume_profile
 
 __all__ = [
+    "average_daily_range",
     "macd",
     "rsi",
     "moving_averages",

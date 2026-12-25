@@ -7,6 +7,19 @@ import pandas as pd
 from hormax.exceptions import StockDataError
 
 
+def average_daily_range(high: pd.Series, low: pd.Series, window: int = 20) -> pd.Series:
+    """Average daily range (ADR): the mean of ``high / low`` minus one.
+
+    The window ends at and includes each row; rows without a full window are
+    NaN. Unlike ATR this ignores gaps, because it measures how far a stock
+    moves *within* a day.
+    """
+    if window < 1:
+        raise ValueError(f"window must be at least 1, got {window}")
+    ratio = high.astype("float64") / low.astype("float64")
+    return ratio.rolling(window, min_periods=window).mean() - 1.0
+
+
 def bollinger_bands(
     close: pd.Series,
     *,

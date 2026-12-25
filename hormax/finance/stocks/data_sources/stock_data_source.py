@@ -5,7 +5,7 @@ from external data providers.
 """
 
 from datetime import date, datetime, timezone
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import pandas as pd
 import yfinance as yf
@@ -121,6 +121,32 @@ class StockDataSource:
             raise StockDataError(
                 f"Failed to fetch data for {ticker.symbol}: {e}"
             ) from e
+
+    def fetch_splits(self, ticker: Ticker) -> List[Tuple[str, float]]:
+        """Return the full split history as ``(ex_date, ratio)``, oldest first.
+
+        The provider's ``Close`` is already split-adjusted, so this is what it
+        takes to recover the price a stock was really quoted at.
+
+        Raises:
+            StockDataError: If the provider returned nothing. An empty list
+                must mean "never split", not "could not tell".
+        """
+        try:
+            history = yf.Ticker(ticker.symbol).history(
+                period="max", auto_adjust=False, actions=True, timeout=self.timeout
+            )
+        except Exception as e:
+            raise StockDataError(
+                f"Failed to fetch splits for {ticker.symbol}: {e}"
+            ) from e
+        if history.empty or "Stock Splits" not in history.columns:
+            raise StockDataError(f"No split history returned for {ticker.symbol}")
+        splits = history["Stock Splits"]
+        return [
+            (day.strftime("%Y-%m-%d"), float(ratio))
+            for day, ratio in splits[splits > 0].items()
+        ]
 
     @staticmethod
     def _flatten_columns(df: pd.DataFrame, ticker: Ticker) -> pd.DataFrame:
